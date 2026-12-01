@@ -1,17 +1,20 @@
+import logging
 import os
 import re
 import shutil
 import subprocess
 import uuid
 import json
-from pathlib import PurePath
-from pathlib import Path
+from pathlib import PurePath, Path
 from urllib.parse import urlparse
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("muzik-downloader")
 
 APP_PASSWORD = os.getenv("APP_PASSWORD", "")
 ALLOWED_FORMATS = {"mp3", "flac", "m4a", "opus"}
@@ -29,10 +32,15 @@ class DownloadRequest(BaseModel):
     format: str
 
 
-def validate_url(url: str) -> None:
-    parsed = urlparse(url.strip())
+def extract_and_validate_url(raw_url: str) -> str:
+    match = re.search(r"https?://\S+", raw_url.strip())
+    if not match:
+        raise HTTPException(status_code=400, detail="URL non valida")
+    clean_url = match.group(0).replace("music.youtube.com", "www.youtube.com")
+    parsed = urlparse(clean_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise HTTPException(status_code=400, detail="URL non valida")
+    return clean_url
 
 
 def require_auth(token: str | None = Header(default=None, alias="X-Auth-Token")) -> None:
@@ -47,33 +55,39 @@ def clean_filename(title: str) -> str:
 
 
 def run_yt_dlp(args: list[str]) -> subprocess.CompletedProcess[str]:
+    cookie_args = ["--cookies", "/app/cookies.txt"] if os.path.exists("/app/cookies.txt") else []
     try:
         return subprocess.run(
-            ["yt-dlp", *args],
+            ["yt-dlp", "--no-cache-dir", "--js-runtimes", "node", *cookie_args, *args],
             capture_output=True,
             text=True,
             timeout=600,
             check=False,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.exception("Errore esecuzione subprocess yt-dlp")
         raise HTTPException(status_code=500, detail="yt-dlp non è riuscito a elaborare il media") from exc
 
 
 @app.post("/api/info")
 def get_info(payload: UrlRequest, token: str | None = Header(default=None, alias="X-Auth-Token")):
     require_auth(token)
-    validate_url(payload.url)
+    clean_url = extract_and_validate_url(payload.url)
 
-    result = run_yt_dlp(["--dump-json", "--no-playlist", "--skip-download", payload.url.strip()])
+    result = run_yt_dlp(["--dump-json", "--no-playlist", "--skip-download", clean_url])
     if result.returncode != 0:
-        raise HTTPException(status_code=500, detail="yt-dlp non è riuscito ad ottenere le informazioni")
+        err_msg = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "Errore sconosciuto"
+        logger.error("yt-dlp /api/info failed for %s: %s", clean_url, result.stderr)
+        raise HTTPException(status_code=500, detail=f"Errore yt-dlp: {err_msg}")
 
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
+        logger.error("JSON non valido da yt-dlp: %s", result.stdout[:300])
         raise HTTPException(status_code=500, detail="Risposta yt-dlp non valida") from exc
 
-    thumbnail = data.get("thumbnail") or data.get("thumbnails", [{}])[-1].get("url")
+    thumbnails = data.get("thumbnails") or []
+    thumbnail = data.get("thumbnail") or (thumbnails[-1].get("url") if thumbnails else None)
     return {
         "title": data.get("title") or "Senza titolo",
         "artist": data.get("artist") or data.get("creator") or data.get("uploader") or "Sconosciuto",
@@ -89,7 +103,7 @@ def download_audio(
     token: str | None = Header(default=None, alias="X-Auth-Token"),
 ):
     require_auth(token)
-    validate_url(payload.url)
+    clean_url = extract_and_validate_url(payload.url)
 
     output_format = payload.format.lower()
     if output_format not in ALLOWED_FORMATS:
@@ -102,17 +116,21 @@ def download_audio(
         output_template = str(workdir / "%(title)s.%(ext)s")
         args = [
             "--no-playlist",
+            "-f", "bestaudio/best",
             "--extract-audio",
             "--audio-format", output_format,
+            "--audio-quality", "0",
             "--embed-thumbnail",
             "--add-metadata",
             "--convert-thumbnails", "jpg",
             "-o", output_template,
-            payload.url.strip(),
+            clean_url,
         ]
         result = run_yt_dlp(args)
         if result.returncode != 0:
-            raise HTTPException(status_code=500, detail="yt-dlp non è riuscito a convertire il file audio")
+            err_msg = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "Errore sconosciuto"
+            logger.error("yt-dlp /api/download failed for %s: %s", clean_url, result.stderr)
+            raise HTTPException(status_code=500, detail=f"Errore conversione: {err_msg}")
 
         files = [p for p in workdir.iterdir() if p.is_file()]
         candidates = [p for p in files if p.suffix.lower() == f".{output_format}"]
@@ -132,12 +150,12 @@ def download_audio(
         shutil.rmtree(workdir, ignore_errors=True)
         raise
     except Exception as exc:
+        logger.exception("Errore imprevisto durante il download")
         shutil.rmtree(workdir, ignore_errors=True)
         raise HTTPException(status_code=500, detail="Errore durante la creazione del file audio") from exc
 
 
 static_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist"
-# In the container, static/ is an explicit copy of the frontend build.
 container_static = Path("/app/static")
 if container_static.is_dir():
     static_dir = container_static

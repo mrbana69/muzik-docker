@@ -8,3 +8,4 @@ __pycache__/
 *.part
 .DS_Store
 .vscode/
+cookies.txt
