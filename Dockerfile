@@ -12,11 +12,14 @@ RUN npm run build
 FROM python:3.12-slim
 WORKDIR /app
 
-# Installa ffmpeg e copia Node.js 20 LTS per il challenge solver di yt-dlp
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg && \
+    apt-get install -y --no-install-recommends ffmpeg curl ca-certificates unzip && \
     rm -rf /var/lib/apt/lists/*
-COPY --from=node:20-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+
+# Installa Deno (runtime JS raccomandato da yt-dlp)
+RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
 
 COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
@@ -24,7 +27,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/main.py ./main.py
 COPY --from=frontend /app/frontend/dist ./static
 
-RUN useradd -m appuser && chown -R appuser:appuser /app
+RUN useradd -m appuser && \
+    mkdir -p /tmp/downloads && \
+    chown -R appuser:appuser /app /tmp/downloads
+
 USER appuser
 
 EXPOSE 8000

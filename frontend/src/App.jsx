@@ -62,8 +62,15 @@ export default function App() {
       const response = await apiRequest('/api/download', { url: url.trim(), format: format.toLowerCase() }, password)
       const blob = await response.blob()
       const disposition = response.headers.get('Content-Disposition') || ''
+      const matchStar = disposition.match(/filename\*=UTF-8''([^;]+)/i)
       const match = disposition.match(/filename="?([^";]+)"?/i)
-      const filename = match ? match[1] : `track.${format.toLowerCase()}`
+      let filename = matchStar ? decodeURIComponent(matchStar[1]) : (match ? match[1] : '')
+      if (!filename) {
+        const base = preview?.artist && preview?.title
+          ? `${preview.artist} - ${preview.title}`
+          : (preview?.title || 'download')
+        filename = `${base}.${format.toLowerCase()}`
+      }
       const objectUrl = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = objectUrl
