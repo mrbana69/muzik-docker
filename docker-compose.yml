@@ -1,0 +1,9 @@
+services:
+  musik:
+    build: .
+    container_name: muzik-downloader
+    restart: unless-stopped
+    environment:
+      APP_PASSWORD: ${APP_PASSWORD}
+    ports:
+      - "127.0.0.1:11434:8000"
